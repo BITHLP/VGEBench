@@ -1,0 +1,2 @@
+openAI: sk-your-api-key
+deepseek: sk-your-api-key

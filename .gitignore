@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Runtime outputs and local credentials
+results/
+*.log
+*.err.log
+
+# Large assets are distributed separately.
+image_view/*
+!image_view/.gitkeep
