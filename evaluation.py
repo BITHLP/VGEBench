@@ -7,7 +7,6 @@ import argparse
 from pathlib import Path
 from collections import deque
 
-# 配置：请修改为你实际的项目根目录路径
 PROJECT_ROOT = Path(__file__).parent 
 
 
@@ -19,8 +18,7 @@ def load_json(path):
         return json.load(f)
 
 def parse_action_from_text(text):
-    """从模型回复中提取动作和坐标"""
-    # 兼容 Markdown 格式 (如 **Action:**)
+    """Parse an action from model output."""
     matches = list(re.finditer(r"Action:[\s\*]*(\w+)\s*\((.*?)\)", text, re.DOTALL))
     if not matches:
         return None
@@ -40,7 +38,7 @@ def parse_action_from_text(text):
     return {"action": action_name, "coord": coord}
 
 def is_point_in_bbox(point, bbox_entry):
-    """检查点是否在 bbox 内"""
+    """Check whether a point lies inside a bounding box."""
     if not point or not bbox_entry or len(bbox_entry) != 6:
         return False
     x_abs, y_abs, w_abs, h_abs, img_w, img_h = bbox_entry
@@ -52,14 +50,10 @@ def is_point_in_bbox(point, bbox_entry):
     return xmin <= px <= xmax and ymin <= py <= ymax
 
 def get_optimal_state_set(state_machine, start_state, goal_states):
-    """
-    仅用于获取最优路径经过的 '状态集合' (用于计算 State-F1)，
-    不再用于计算步数长度(SPL)。
-    """
+    """Return states on an optimal path to the goal."""
     optimal_states = set()
     current_start = start_state
     
-    # 简单的邻接表构建
     adj = {}
     states_data = state_machine.get("states", {})
     for s_name, s_data in states_data.items():
@@ -79,7 +73,7 @@ def get_optimal_state_set(state_machine, start_state, goal_states):
             curr, path = queue.popleft()
             if curr == goal:
                 optimal_states.update(path)
-                current_start = goal # 下一阶段从当前目标开始
+                current_start = goal
                 found = True
                 break
             
@@ -90,15 +84,12 @@ def get_optimal_state_set(state_machine, start_state, goal_states):
                         queue.append((nxt, path + [nxt]))
         
         if not found:
-            return set() # 无法到达
+            return set()
 
     return optimal_states
 
 def get_shortest_distance(state_machine, start_state, goal_state):
-    """
-    计算从 start_state 到 goal_state 的最短步数 (BFS)。
-    如果不可达，返回 float('inf')。
-    """
+    """Return the BFS distance between two states."""
     if start_state == goal_state:
         return 0
         
@@ -129,24 +120,18 @@ def get_shortest_distance(state_machine, start_state, goal_state):
     return float('inf')
 
 def evaluate_single_episode(row, project_root):
-    # 1. 解析数据
     try:
         qa_info = json.loads(row['QA_info'])
         chat_history = json.loads(row['chat'])
     except Exception as e:
-        # print(f"Error parsing JSON for ID {row.get('id', 'Unknown')}: {e}")
         return None
 
-    # === 修改点：直接读取 optimal_step ===
     l_opt = qa_info.get("optimal_step", 0) 
 
-    # 加载状态机
     tool_rel_path = qa_info["tool_path"]
     sm_path = project_root / tool_rel_path / "specific_state_machine.json"
     
-    # 如果找不到状态机，尝试修补路径 (处理 Windows/Linux 路径分隔符差异)
     if not sm_path.exists():
-        # 尝试替换反斜杠
         tool_rel_path_fix = tool_rel_path.replace("\\", "/")
         sm_path = project_root / tool_rel_path_fix / "specific_state_machine.json"
         
@@ -156,19 +141,15 @@ def evaluate_single_episode(row, project_root):
         
     state_machine = load_json(sm_path)
 
-    # 目标定义
     goal_state_list = qa_info["goal_state"]
     initial_state = state_machine.get("initial_state")
     
-    # === 指标计算变量 ===
     goals_achieved_count = 0
     current_goal_idx = 0
     
-    # 提取实际轨迹
     actual_states = [initial_state]
     actions_executed = [] 
     
-    # 追踪当前状态，用于 TIR 计算
     current_state_tracker = initial_state
     current_goal_idx_tracker = 0
     
@@ -176,7 +157,6 @@ def evaluate_single_episode(row, project_root):
 
     for entry in chat_history:
         if entry['role'] == 'assistant':
-            # 获取本轮经过的所有状态 (包括中间状态)
             transitions = entry.get('state_transition', [])
             states_visited_this_turn = []
             
@@ -185,14 +165,11 @@ def evaluate_single_episode(row, project_root):
                     if 'to' in t:
                         states_visited_this_turn.append(t['to'])
             else:
-                # 如果没有 transition 记录 (例如无效动作)，则检查 current_state
                 if 'current_state' in entry and entry['current_state']:
                     states_visited_this_turn.append(entry['current_state'])
 
-            # 1. 更新实际经历的状态列表 (用于 State-F1)
             actual_states.extend(states_visited_this_turn)
             
-            # 2. 检查是否达成当前目标 (SR/SSR)
             goal_achieved_this_turn = False
             for s in states_visited_this_turn:
                 if current_goal_idx < len(goal_state_list):
@@ -207,8 +184,7 @@ def evaluate_single_episode(row, project_root):
             transitions = entry.get('state_transition', [])
             is_valid_transition = len(transitions) > 0
             
-            # 获取动作执行后的状态 (如果有转换)
-            next_state_from_history = entry.get('current_state') # 这是转换后的状态
+            next_state_from_history = entry.get('current_state')
             
             if parsed:
                 actions_executed.append({
@@ -224,16 +200,13 @@ def evaluate_single_episode(row, project_root):
                 if goal_achieved_this_turn:
                     last_success_action_idx = len(actions_executed) - 1
             
-            # 更新 tracker
             if next_state_from_history:
                 current_state_tracker = next_state_from_history
             
-            # 更新 goal tracker (逻辑同上)
             if current_goal_idx_tracker < len(goal_state_list):
                 if current_state_tracker == goal_state_list[current_goal_idx_tracker]:
                     current_goal_idx_tracker += 1
 
-    # 补充 view 信息
     action_idx = 0
     for i, entry in enumerate(chat_history):
         if entry['role'] == 'user' and action_idx < len(actions_executed):
@@ -242,20 +215,16 @@ def evaluate_single_episode(row, project_root):
                 actions_executed[action_idx]['view_before'] = view_match.group(1).strip()
             action_idx += 1
 
-    # === 1. Task Performance (SR, SSR) ===
     success = (goals_achieved_count == len(goal_state_list))
     ssr = goals_achieved_count / len(goal_state_list) if len(goal_state_list) > 0 else 0
 
-    # === 2. Efficiency (SPL, State-F1) ===
     l_act = len(actions_executed)
     
-    # SPL: 使用直接读取的 l_opt
     if success and l_opt > 0:
         spl = float(l_opt) / max(l_act, l_opt)
     else:
         spl = 0.0
         
-    # State-F1: 仍然需要 BFS 获取最优路径的状态集合 (因为 xlsx 里只给了步数，没给具体经过了哪些状态)
     opt_states_set = get_optimal_state_set(state_machine, initial_state, goal_state_list)
     act_states_set = set(actual_states)
     
@@ -270,7 +239,6 @@ def evaluate_single_episode(row, project_root):
         else:
             state_f1 = 2 * (precision * recall) / (precision + recall)
 
-    # === 3. Visual Grounding (EIR, TIR, VSPS) ===
     valid_interaction_count = 0 
     target_interaction_count = 0 
     spatial_actions = ["press", "rotate", "push", "pull", "grasp"]
@@ -293,7 +261,6 @@ def evaluate_single_episode(row, project_root):
         if aname in spatial_actions:
             total_spatial_actions += 1
             if coord and view:
-                # EIR
                 hit_any = False
                 view_clean = view.replace("(locked)", "")
                 for b in all_bboxes:
@@ -303,17 +270,13 @@ def evaluate_single_episode(row, project_root):
                 if hit_any:
                     valid_interaction_count += 1
                 
-                # TIR (New Logic)
-                # 1. 确定当前目标状态
                 curr_goal_idx = act['current_goal_idx']
                 if curr_goal_idx < len(goal_state_list):
                     target_goal_state = goal_state_list[curr_goal_idx]
                     curr_state = act['state_before']
                     
-                    # 计算当前到目标的距离
                     dist_curr = get_shortest_distance(state_machine, curr_state, target_goal_state)
                     
-                    # 寻找所有能缩短距离的 bbox
                     target_bboxes = []
                     
                     states_data = state_machine.get("states", {})
@@ -325,12 +288,10 @@ def evaluate_single_episode(row, project_root):
                             nxt = trans.get("next_state")
                             if nxt:
                                 dist_next = get_shortest_distance(state_machine, nxt, target_goal_state)
-                                # 如果下一跳距离更短，或者已经是目标状态(dist=0)，则认为是有效路径
                                 if dist_next < dist_curr:
                                     if "bbox" in trans:
                                         target_bboxes.extend(trans["bbox"])
                     
-                    # 检查是否命中 target_bboxes
                     hit_target = False
                     for b in target_bboxes:
                         if b.get("view") == view_clean and is_point_in_bbox(coord, b.get("coordinate")):
@@ -345,20 +306,15 @@ def evaluate_single_episode(row, project_root):
 
     eir = valid_interaction_count / total_spatial_actions if total_spatial_actions > 0 else 1.0 
     tir = target_interaction_count / total_spatial_actions if total_spatial_actions > 0 else 1.0 
-    # vsps = view_switch_count / goals_achieved_count if goals_achieved_count > 0 else float(view_switch_count)
-    # Modified VSPS: Only consider episodes with at least one goal achieved
-    # vsps = view_switch_count / goals_achieved_count if goals_achieved_count > 0 else None
     
     vsps = None
     if goals_achieved_count > 0 and last_success_action_idx >= 0:
         relevant_switches = 0
-        # Only count switches up to the last successful action
         for i in range(last_success_action_idx + 1):
             if actions_executed[i]['parsed']['action'].lower() == "switch_view":
                 relevant_switches += 1
         vsps = relevant_switches / goals_achieved_count
 
-    # === 4. Reasoning (EER) ===
     invalid_ops = 0
     total_ops = len(actions_executed)
     
@@ -378,7 +334,6 @@ def evaluate_single_episode(row, project_root):
                not act['is_valid_transition']:
                is_repetitive = True
         
-        # New: Dangerous Transition (State contains "Error")
         is_dangerous = False
         state_after = act.get('state_after')
         if state_after and "error" in state_after.lower():
@@ -404,10 +359,8 @@ def evaluate_single_episode(row, project_root):
     }
 
 def evaluate_file(target_file_name):
-    # 自动寻找 results 目录下的文件，优先读取 xlsx，如果只有 csv 则读取 csv
     result_dir = PROJECT_ROOT / "results"
     
-    # 检查并移除扩展名，避免重复
     if target_file_name.lower().endswith(".xlsx"):
         target_file_name = target_file_name[:-5]
     elif target_file_name.lower().endswith(".csv"):
@@ -425,11 +378,10 @@ def evaluate_file(target_file_name):
         file_used = xlsx_path
     elif csv_path.exists():
         print(f"Loading CSV: {csv_path}")
-        # 有时候 csv 需要指定 encoding 或者 sep
         try:
             df = pd.read_csv(csv_path)
         except:
-            df = pd.read_csv(csv_path, encoding='gbk') # 尝试中文编码
+            df = pd.read_csv(csv_path, encoding='gbk')
         file_used = csv_path
     else:
         print(f"Target file {target_file_name} not found in {result_dir}.")
@@ -460,7 +412,6 @@ def evaluate_file(target_file_name):
     print(f"View Switches Per Success (VSPS): {results_df['VSPS'].mean():.2f}")
     print(f"Effective Exploration Rate (EER): {results_df['EER'].mean():.2%}")
     
-    # New Metric: GVSPS_E (Global View Switches Per Success per Episode)
     total_vs = results_df['raw_view_switch_count'].sum()
     total_goals = results_df['raw_goals_achieved_count'].sum()
     num_episodes = len(results_df)

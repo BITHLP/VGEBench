@@ -11,19 +11,14 @@ import pandas as pd
 from collections import deque
 import hashlib
 
-# Configuration
 PROJECT_ROOT = Path(__file__).parent
 QA_FILE = PROJECT_ROOT / "polished_QA.json"
 SYSTEM_PROMPT_FILE = PROJECT_ROOT / "prompts" / "system prompt.txt"
 RESULTS_DIR = PROJECT_ROOT / "results"
 
-# Interaction Budget Configuration
-# bb (redundancy factor) used for dynamic budget adjustment
 REDUNDANCY_FACTOR = 5
-# Per-subtask interaction budget (prevents early-step looping)
 BASE_REMAINING_INTERACTIONS = 10
 
-# Views
 AXONOMETRIC_VIEWS = {"front_top", "back_bottom"}
 STANDARD_VIEWS = {"front", "back", "left", "right", "top", "bottom", "dashboard"}
 
@@ -36,25 +31,14 @@ def load_file(path):
         return f.read()
 
 def load_system_prompt():
-    """
-    统一读取与规范化 system prompt，并在此处唯一地追加后缀。
-    - 移除 BOM：utf-8-sig
-    - 统一换行：\n
-    - 去除末尾空白
-    - 追加一次性后缀，不在模型内部再追加
-    """
+    """Load and normalize the benchmark system prompt."""
     raw = Path(SYSTEM_PROMPT_FILE).read_text(encoding='utf-8-sig')
     norm = raw.replace('\r\n', '\n').replace('\r', '\n').rstrip()
     suffix = "\nYou should reason internally but keep the reasoning minimal. Focus on producing the final answer only. Avoid unnecessary internal deliberation."
     return norm + suffix
 
 def parse_model_output(output_text):
-    """
-    Parses the model output to extract the action.
-    Expected format: ActionName(coord=[x, y], params=[...])
-    Handles unquoted strings and '*' in params.
-    """
-    # Check for multiple actions
+    """Parse a model response into an action name, coordinates, and parameters."""
     matches = list(re.finditer(r"Action:\s*(\w+)\s*\((.*?)\)", output_text, re.DOTALL))
     if not matches:
         return None
@@ -68,7 +52,6 @@ def parse_model_output(output_text):
     coord = None
     params = []
     
-    # Extract coord
     coord_match = re.search(r"coord\s*=\s*\[([^\]]+)\]", args_str)
     if coord_match:
         coord_content = coord_match.group(1)
@@ -78,7 +61,6 @@ def parse_model_output(output_text):
             print(f"Error parsing coord: {coord_content}")
             coord = None
 
-    # Extract params
     params_match = re.search(r"params\s*=\s*\[([^\]]*)\]", args_str)
     if params_match:
         params_content = params_match.group(1).strip()
@@ -90,7 +72,6 @@ def parse_model_output(output_text):
                 elif item == '*':
                     params.append('*')
                 else:
-                    # Handle quotes if present, otherwise take as string
                     if (item.startswith('"') and item.endswith('"')) or (item.startswith("'") and item.endswith("'")):
                         params.append(item[1:-1])
                     else:
@@ -118,10 +99,7 @@ def is_point_in_bbox(point, bbox_entry):
     return xmin <= px <= xmax and ymin <= py <= ymax
 
 def get_shortest_distance(state_machine, start_state, goal_state):
-    """
-    Calculates the shortest path distance (BFS) from start_state to goal_state.
-    Returns float('inf') if unreachable.
-    """
+    """Return the BFS distance between two states."""
     if start_state == goal_state:
         return 0
         
@@ -155,7 +133,7 @@ def _normalize_view_name(view_name: str) -> str:
     return str(view_name).replace("(locked)", "")
 
 def _immediate_closure(state_machine, state_name):
-    """Follow deterministic immediate transitions (first one) until stable."""
+    """Apply deterministic immediate transitions until stable."""
     curr = state_name
     visited = {curr}
     while True:
@@ -179,7 +157,7 @@ def _immediate_closure(state_machine, state_name):
         visited.add(curr)
 
 def _transition_allowed_views(trans, available_views):
-    """Return a set of allowed views (normalized) for executing this transition."""
+    """Return normalized views allowed for a transition."""
     bbox_list = trans.get("bbox", []) or []
     if bbox_list:
         views = {_normalize_view_name(b.get("view")) for b in bbox_list if b.get("view")}
@@ -187,13 +165,12 @@ def _transition_allowed_views(trans, available_views):
             views &= set(available_views)
         return views
 
-    # No bbox: treat as executable in any standard view we have.
     if available_views is None:
         return set(STANDARD_VIEWS)
     return set(available_views) & set(STANDARD_VIEWS)
 
 def _build_action_graph(state_machine, available_views=None):
-    """Build action-level graph: each edge represents one model action (excluding immediate)."""
+    """Build an action graph excluding immediate transitions."""
     graph = {}
     states_data = state_machine.get("states", {})
     for s_name, s_data in states_data.items():
@@ -235,7 +212,7 @@ def _shortest_action_distance(graph, start_state, goal_state):
     return float('inf'), dist
 
 def _min_view_switches_on_shortest_path(state_machine, start_state, goal_state, start_view, available_views=None):
-    """Compute minimal number of Switch_view actions needed along any shortest action path."""
+    """Return the minimum view switches on a shortest action path."""
     start_view = _normalize_view_name(start_view)
     available_norm = None
     if available_views is not None:
@@ -278,9 +255,7 @@ def _compute_required_remaining(state_machine, current_state, next_goal_state, c
     return int(REDUNDANCY_FACTOR * (dist + k))
 
 def get_optional_views(tool_path):
-    """
-    Scans tool_path for .png files and returns sorted list of views.
-    """
+    """Return sorted PNG view names available for a device."""
     views = []
     if not os.path.exists(tool_path):
         return ["front_top"]
@@ -325,27 +300,22 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
             return trans.get("next_state"), trans.get("transition_description"), None
         return None, None, None
 
-    # Handle view matching for dashboard(locked)
     effective_view = current_view.replace("(locked)", "")
 
     possible_transitions = []
     
-    # Feedback flags
     hit_component_but_wrong_action = False
     hit_component_correct_action_wrong_params = False
     hit_rotation_limit = False
 
-    # 1. First pass: Check for valid transitions
     for group_name, transitions in transitions_map.items():
         if group_name == "immediate" or group_name == "timed_wait":
             continue 
 
         for trans in transitions:
-            # Check Action Name
             if trans.get("atomic_action", "").lower() != user_action:
                 continue
             
-            # Check Params
             target_params = trans.get("parameter", [])
             norm_user_params = [str(p) for p in user_params]
             norm_target_params = [str(p) for p in target_params]
@@ -370,14 +340,11 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
                         break
             
             if not params_match:
-                # Action matched, but params failed. 
-                # Check if coord hits this transition's bbox to set feedback flag
                 bbox_list = trans.get("bbox", [])
                 for b in bbox_list:
                     if b.get("view") == effective_view:
                         if is_point_in_bbox(user_coord, b.get("coordinate")):
                             
-                            # Check for specific rotation limit feedback
                             if user_action == "rotate" and len(target_params) > 1 and len(user_params) > 1:
                                 target_extent = str(target_params[1])
                                 try:
@@ -391,10 +358,8 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
                             break
                 continue
             
-            # Action & Params matched. Check BBox
             bbox_list = trans.get("bbox", [])
             if not bbox_list:
-                # No bbox requirement, this is a match
                 possible_transitions.append(trans)
                 continue
             
@@ -408,14 +373,11 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
             if match_found:
                 possible_transitions.append(trans)
 
-    # 2. If no valid transition found, check for "Wrong Action" feedback
     if not possible_transitions:
-        # Iterate all transitions again to see if we hit a component that supports OTHER actions
         for group_name, transitions in transitions_map.items():
             if group_name == "immediate" or group_name == "timed_wait":
                 continue
             for trans in transitions:
-                # Skip if action matches (already handled above)
                 if trans.get("atomic_action", "").lower() == user_action:
                     continue
                 
@@ -430,7 +392,6 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
             if hit_component_but_wrong_action:
                 break
 
-    # Determine return values
     if not possible_transitions:
         feedback = None
         if hit_rotation_limit:
@@ -445,7 +406,6 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
         trans = possible_transitions[0]
         return trans.get("next_state"), trans.get("transition_description"), None
     
-    # Multiple matches found, prioritize based on distance to goal
     if target_goal_state:
         best_trans = None
         min_dist = float('inf')
@@ -462,7 +422,6 @@ def check_single_transition(current_state_name, state_machine, action_payload, c
         if best_trans:
             return best_trans.get("next_state"), best_trans.get("transition_description"), None
             
-    # Fallback: return the first one if no goal state or distances are equal/inf
     trans = possible_transitions[0]
     return trans.get("next_state"), trans.get("transition_description"), None
 
@@ -513,7 +472,7 @@ def get_transition_chain(current_state, state_machine, action_payload, current_v
     return curr, history, None
 
 def resolve_initial_state(state_machine):
-    """Resolve immediate transitions from the initial state before the first action."""
+    """Resolve immediate transitions from the initial state."""
     current_state = state_machine.get("initial_state")
     states = state_machine.get("states", {})
     history = []
@@ -563,10 +522,7 @@ def resolve_initial_state(state_machine):
     return current_state, history, feedback
 
 def check_passive_unlock(state_machine, action_payload, current_view):
-    """
-    Checks if the action triggers a passive unlock of the dashboard.
-    Condition: Action hits a bbox in current view that is defined in dashboard_bbox.
-    """
+    """Check whether an action unlocks the dashboard."""
     dashboard_bbox_list = state_machine.get("dashboard_bbox", [])
     if not dashboard_bbox_list:
         return False
@@ -574,11 +530,9 @@ def check_passive_unlock(state_machine, action_payload, current_view):
     user_action = action_payload["action"].lower()
     user_coord = action_payload["coord"]
     
-    # Passive unlock doesn't apply to Switch_view or Timed_wait
     if user_action == "switch_view" or user_action == "timed_wait":
         return False
     
-    # If no coord, cannot hit bbox
     if not user_coord:
         return False
 
@@ -699,7 +653,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
     )
     print(f"Output file: {output_file}")
 
-    # Resume logic
     results = []
     processed_ids = set()
     
@@ -707,12 +660,10 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
         try:
             print("Found existing output file, loading progress...")
             existing_df = pd.read_excel(output_file)
-            # Convert NaN to None or empty string if needed, but dict records usually handle it
             results = existing_df.to_dict('records')
             processed_ids = set(existing_df['id'].tolist())
             print(f"Resuming with {len(results)} already processed items.")
 
-            # Cleanup: Remove tail data with connection errors
             original_count = len(results)
             valid_idx = original_count - 1
             while valid_idx >= 0:
@@ -750,7 +701,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
     print("Loading System Prompt...")
     try:
         system_prompt = load_system_prompt()
-        # 可选调试：确认所有轮次一致
         b = system_prompt.encode('utf-8')
         print(f"[SysPrompt] bytes={len(b)}, sha256={hashlib.sha256(b).hexdigest()[:12]}")
     except FileNotFoundError:
@@ -769,27 +719,23 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
         print(f"Failed to load model '{model_name}': {e}")
         return
 
-    # Slice the data
     target_qa_data = qa_data[start_idx:end_idx]
 
     if random_ratio < 100:
         random.seed(42)
         total_in_slice = len(target_qa_data)
         keep_count = int(total_in_slice * random_ratio / 100)
-        # Random sample indices to keep
         if keep_count < total_in_slice:
             kept_indices = sorted(random.sample(range(total_in_slice), keep_count))
             target_qa_data = [target_qa_data[idx] for idx in kept_indices]
             print(f"Random sampling ({random_ratio}%): Kept {len(target_qa_data)}/{total_in_slice} items.")
 
     for i, item in enumerate(target_qa_data):
-        # Modulus filtering
         if modulus is not None and modulus > 0:
             if item['id'] % modulus != 0:
                 continue
 
         if item['id'] in processed_ids:
-            # print(f"Skipping ID {item['id']} (already processed)")
             continue
 
         print(f"\n=== Test Case {item['id']} ({i + 1}/{len(target_qa_data)}) ===")
@@ -862,14 +808,12 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                 "instruction": current_instruction
             }
             
-            # Fix image loading for dashboard(locked)
             view_to_load = current_view.replace("(locked)", "")
             image_filename = f"{view_to_load}.png"
             image_path = os.path.join(tool_path, image_filename)
             
             messages = []
             
-            # Apply history limit
             if history == -1:
                 turns_to_include = chat_history
             else:
@@ -880,12 +824,10 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
 
             for turn in turns_to_include:
                 u_msg = f"[Optional Views]: {turn['optional_view_list']}\n[Current View]: {turn['current_view']}\n[Environment Feedback]: {turn['feedback']}\n[Instruction]: {turn['instruction']}"
-                # 历史 user 一律使用多模态列表结构（即使无图片）
                 messages.append({"role": "user", "content": [{"type": "text", "text": u_msg}]})
                 messages.append({"role": "assistant", "content": turn['response']})
 
             current_u_msg = f"[Optional Views]: {optional_view_list}\n[Current View]: {current_view}\n[Environment Feedback]: {last_feedback}\n[Instruction]: {current_instruction}"
-            # 当前 user 同样使用多模态列表结构，图片由模型层追加
             messages.append({"role": "user", "content": [{"type": "text", "text": current_u_msg}]})
             
             try:
@@ -916,7 +858,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
 
             print(f"Action: {response}")
 
-            # Count every model action towards budgets
             interaction_steps += 1
             remaining_interactions -= 1
             
@@ -947,18 +888,13 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
             view_changed = False
             passive_unlocked = False
 
-            # C. Multiple Actions Warning
             if action_data.get("has_multiple"):
                 print("Warning: Multiple actions detected.")
                 last_feedback = "System Notification: Multiple actions detected. Only the first atomic action is executed."
-                # We continue execution of the first action, but the feedback will be overwritten if other errors occur.
-                # To preserve this warning, we should prepend it or handle it carefully.
-                # For now, let's set it as initial feedback part.
                 multi_action_warning = "System Notification: Multiple actions detected. Only the first atomic action is executed.\n"
             else:
                 multi_action_warning = ""
 
-            # B. Missing Coordinates Check
             spatial_actions = ["press", "rotate", "push", "pull", "grasp"]
             if action_name in spatial_actions and not coord:
                 print(f"Action rejected: {action_name} missing coordinates")
@@ -967,7 +903,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                 chat_history.append(turn_record)
                 continue
 
-            # A. Parameter Validity Check
             param_error = None
             if action_name == "press":
                 if len(params) != 1 or params[0] not in [0, 1, 2]:
@@ -978,7 +913,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                 else:
                     if params[0] not in [0, 1, '*']:
                         param_error = f"Invalid direction for Rotate: {params[0]}."
-                    # extent can be int or '*'
             elif action_name == "push" or action_name == "pull":
                 if len(params) != 1 or params[0] not in [0, 1, 2, 3, 4]:
                     param_error = f"Invalid params for {action_data['action']}: {params}."
@@ -993,7 +927,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                 chat_history.append(turn_record)
                 continue
 
-            # 0. Check Axonometric View Constraint
             if current_view in ["front_top", "back_bottom"] and action_name != "switch_view":
                 print(f"Action rejected: {action_name} in {current_view}")
                 last_feedback = (f"{multi_action_warning}System Notification: Action '{action_data['action']}' rejected. "
@@ -1004,7 +937,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                 chat_history.append(turn_record)
                 continue
 
-            # 0.5 Check Coordinate Bounds
             if coord:
                 if len(coord) == 2:
                     x, y = coord
@@ -1017,7 +949,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                         chat_history.append(turn_record)
                         continue
             
-            # 1. Check Passive Unlock
             if "dashboard(locked)" in optional_view_list:
                 if check_passive_unlock(state_machine, action_data, current_view):
                     print("Passive Unlock Triggered!")
@@ -1027,24 +958,20 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                     if not dashboard_budget_added:
                         remaining_interactions += REDUNDANCY_FACTOR
                         dashboard_budget_added = True
-                    # Do NOT execute transition
                     passive_unlocked = True
                     last_feedback = "The coord of this action is within the dashboard view, dashboard view was unlocked. Since this action triggered passive unlock, the action was not executed. Please switch to the dashboard view and then perform the interaction."
                     
-                    # Update record
                     turn_record["current_state_after"] = current_state
                     chat_history.append(turn_record)
-                    continue # Skip rest of loop
+                    continue
 
             if action_name == "switch_view":
                 if params and len(params) > 0:
                     target = params[0]
                     
-                    # Check if trying to switch to dashboard while locked
                     if (target == "dashboard" or target == "dashboard(locked)") and "dashboard(locked)" in optional_view_list:
                         active_unlock_success = False
                         if coord:
-                             # Check against dashboard_bbox
                              dashboard_bbox_list = state_machine.get("dashboard_bbox", [])
                              effective_view = current_view.replace("(locked)", "")
                              for b in dashboard_bbox_list:
@@ -1065,7 +992,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                                 dashboard_budget_added = True
                             last_feedback = "The dashboard view has been successfully unlocked, and view switched to dashboard."
                         else:
-                            # Failed to unlock
                             print("Switch view to dashboard failed (Locked).")
                             if coord:
                                 last_feedback = "The coordinates are not within the range of the dashboard. Unlocking the dashboard view has failed."
@@ -1080,7 +1006,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                         current_view = target
                         view_changed = True
             
-            # Determine current target goal state
             target_goal_state = None
             if current_goal_idx < len(goal_state_list):
                 target_goal_state = goal_state_list[current_goal_idx]
@@ -1093,14 +1018,13 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
             
             if not transition_chain:
                 if view_changed:
-                    if "Warning" not in last_feedback: # Don't overwrite warning
+                    if "Warning" not in last_feedback:
                          last_feedback = f"{multi_action_warning}Switched view to {current_view}."
                 else:
                     if "Warning" not in last_feedback:
                         if action_name == "timed_wait":
                             last_feedback = f"{multi_action_warning}System Notification: Waiting had no effect. It seems there are no functions currently requiring waiting to be triggered."
                         elif feedback_override:
-                            # Use the specific feedback from check_single_transition
                             last_feedback = f"{multi_action_warning}System Notification: {feedback_override}"
                         else:
                             base_desc = states_data.get(current_state, {}).get("description", "")
@@ -1126,7 +1050,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
                             current_goal_idx += 1
                             current_question_idx += 1
 
-                            # Update per-subtask remaining interactions for next goal
                             if current_goal_idx < len(goal_state_list):
                                 next_goal = goal_state_list[current_goal_idx]
                                 required = _compute_required_remaining(
@@ -1166,7 +1089,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
         }
         results.append(result_row)
         
-        # Immediate save after each item
         df = pd.DataFrame(results)
         try:
             df.to_excel(output_file, index=False)
@@ -1174,7 +1096,6 @@ def run_benchmark(model_name="gpt_5_mini", start_idx=0, end_idx=None, modulus=No
         except Exception as e:
             print(f"  [Auto-Save] Failed: {e}")
 
-    # Final save
     df = pd.DataFrame(results)
     try:
         df.to_excel(output_file, index=False)
